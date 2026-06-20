@@ -1,0 +1,64 @@
+// Bridge server — the cloud layer.
+//   - Serves the BLE console (/) and the remote dashboard (/dashboard.html)
+//   - Ingests telemetry/alerts via POST /api/telemetry
+//   - Stores them, and pushes each one live to every connected dashboard over WebSocket
+//
+// This is what makes "share data to people" literally true: a phone near the
+// hardware POSTs here, and a phone anywhere else sees it instantly.
+
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const http = require('http');
+const path = require('path');
+const { WebSocketServer } = require('ws');
+const store = require('./store');
+
+const PORT = process.env.PORT || 3000;
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+app.use(express.static(path.join(__dirname, '..', 'public')));
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server });
+
+function broadcast(obj) {
+  const msg = JSON.stringify(obj);
+  wss.clients.forEach((c) => { if (c.readyState === 1) c.send(msg); });
+}
+
+// --- ingest: console (or simulator) pushes a reading here ---
+app.post('/api/telemetry', async (req, res) => {
+  const doc = req.body || {};
+  try {
+    await store.addReading(doc);
+    broadcast(doc);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// --- history: dashboards load recent readings on open ---
+app.get('/api/readings', async (req, res) => {
+  const limit = Math.min(parseInt(req.query.limit, 10) || 100, 1000);
+  res.json(await store.getRecent(limit));
+});
+
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true, store: store.getMode(), dashboards: wss.clients.size });
+});
+
+wss.on('connection', (ws) => {
+  ws.send(JSON.stringify({ type: 'hello', msg: 'connected to bridge server' }));
+});
+
+store.init(process.env.MONGO_URI).then(() => {
+  server.listen(PORT, () => {
+    console.log(`[bridge] running on http://localhost:${PORT}`);
+    console.log(`         console   ->  http://localhost:${PORT}/`);
+    console.log(`         dashboard ->  http://localhost:${PORT}/dashboard.html`);
+  });
+});

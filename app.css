@@ -1,0 +1,154 @@
+/*
+ * ESP32 BLE Node  v2  —  dynamic two-way bridge (Bridge Protocol v1.1)
+ * --------------------------------------------------------------------
+ * What's new vs v1: the board now talks back on its own initiative.
+ *   - Pushes an ALERT the instant a reading crosses a threshold (not on the tick)
+ *   - Pushes an EVENT when the onboard button is pressed (true hardware-initiated)
+ *   - ACKs every command so the app knows it was received
+ *   - Thresholds, stream rate, and mode are all set live from the app
+ *
+ * Board: any ESP32 dev board.  Arduino IDE -> Board -> "ESP32 Dev Module".
+ * Libraries: built into the ESP32 Arduino core.
+ * See PROTOCOL.md for the full command/event contract.
+ */
+
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+
+#define SERVICE_UUID    "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define CMD_CHAR_UUID    "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+#define TELEM_CHAR_UUID  "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+
+#define DEVICE_NAME "ESP32-Node-1"
+
+const int LED_PIN    = 2;    // onboard LED / actuator
+const int SENSOR_PIN = 34;   // analog input
+const int BUTTON_PIN = 0;    // onboard BOOT button (active-low) -> hardware event
+
+BLECharacteristic *telemetryChar;
+bool deviceConnected = false;
+
+// --- live-configurable state (changed by app commands) ---
+unsigned long interval = 1000;   // telemetry period, ms
+bool streaming = true;
+int  highLimit = 3500;           // alert above this (0..4095)
+int  lowLimit  = 600;            // alert below this
+int  alertState = 0;             // -1 low, 0 normal, +1 high (tracks transitions)
+
+unsigned long lastSend = 0;
+int  lastButton = HIGH;
+unsigned long lastButtonMs = 0;
+
+// pending ack to flush from loop (don't notify inside the write callback)
+volatile bool ackPending = false;
+char ackCmd[40];
+
+// --- send one JSON event up to the app ---
+void sendJson(const char *json) {
+  if (!deviceConnected) return;
+  telemetryChar->setValue((uint8_t *)json, strlen(json));
+  telemetryChar->notify();
+}
+
+class ServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *s) override { deviceConnected = true; }
+  void onDisconnect(BLEServer *s) override {
+    deviceConnected = false;
+    s->getAdvertising()->start();
+  }
+};
+
+class CommandCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) override {
+    String cmd = String(c->getValue().c_str());
+    cmd.trim();
+    if (cmd.length() == 0) return;
+    Serial.print("CMD <- "); Serial.println(cmd);
+
+    if      (cmd == "LED:ON")   digitalWrite(LED_PIN, HIGH);
+    else if (cmd == "LED:OFF")  digitalWrite(LED_PIN, LOW);
+    else if (cmd.startsWith("PWM:"))  analogWrite(LED_PIN, constrain(cmd.substring(4).toInt(), 0, 255));
+    else if (cmd.startsWith("RATE:")) interval = constrain(cmd.substring(5).toInt(), 100, 60000);
+    else if (cmd == "MODE:STREAM")    streaming = true;
+    else if (cmd == "MODE:IDLE")      streaming = false;
+    else if (cmd.startsWith("LIMIT:HIGH:")) highLimit = constrain(cmd.substring(11).toInt(), 0, 4095);
+    else if (cmd.startsWith("LIMIT:LOW:"))  lowLimit  = constrain(cmd.substring(10).toInt(), 0, 4095);
+    // PING and everything else just get acked (a heartbeat / handshake)
+
+    // queue an ACK so the app sees its command landed
+    cmd.toCharArray(ackCmd, sizeof(ackCmd));
+    ackPending = true;
+  }
+};
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  BLEDevice::init(DEVICE_NAME);
+  BLEServer *server = BLEDevice::createServer();
+  server->setCallbacks(new ServerCallbacks());
+
+  BLEService *service = server->createService(SERVICE_UUID);
+
+  BLECharacteristic *cmdChar = service->createCharacteristic(
+      CMD_CHAR_UUID, BLECharacteristic::PROPERTY_WRITE);
+  cmdChar->setCallbacks(new CommandCallbacks());
+
+  telemetryChar = service->createCharacteristic(
+      TELEM_CHAR_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  telemetryChar->addDescriptor(new BLE2902());
+
+  service->start();
+
+  BLEAdvertising *adv = BLEDevice::getAdvertising();
+  adv->addServiceUUID(SERVICE_UUID);
+  adv->setScanResponse(true);
+  BLEDevice::startAdvertising();
+  Serial.println("BLE node v2 ready. Advertising as " DEVICE_NAME);
+}
+
+void loop() {
+  char buf[110];
+
+  // 1) flush a pending command ACK
+  if (ackPending && deviceConnected) {
+    snprintf(buf, sizeof(buf), "{\"type\":\"k\",\"dev\":\"%s\",\"cmd\":\"%s\",\"ok\":true}", DEVICE_NAME, ackCmd);
+    sendJson(buf);
+    ackPending = false;
+  }
+
+  // 2) hardware-initiated event: button press (debounced, active-low)
+  int b = digitalRead(BUTTON_PIN);
+  if (b == LOW && lastButton == HIGH && millis() - lastButtonMs > 250) {
+    lastButtonMs = millis();
+    snprintf(buf, sizeof(buf), "{\"type\":\"e\",\"dev\":\"%s\",\"msg\":\"BUTTON\",\"ms\":%lu}", DEVICE_NAME, millis());
+    sendJson(buf);
+  }
+  lastButton = b;
+
+  // 3) read sensor + fire alerts the moment a threshold is crossed
+  int raw = analogRead(SENSOR_PIN);
+  int newState = (raw > highLimit) ? 1 : (raw < lowLimit) ? -1 : 0;
+  if (newState != alertState && newState != 0) {
+    snprintf(buf, sizeof(buf), "{\"type\":\"a\",\"dev\":\"%s\",\"msg\":\"%s\",\"raw\":%d,\"ms\":%lu}",
+             DEVICE_NAME, newState == 1 ? "HIGH" : "LOW", raw, millis());
+    sendJson(buf);
+  }
+  alertState = newState;
+
+  // 4) periodic telemetry (only while streaming)
+  if (streaming && deviceConnected && millis() - lastSend > interval) {
+    lastSend = millis();
+    float volts = raw * (3.3f / 4095.0f);
+    snprintf(buf, sizeof(buf), "{\"type\":\"t\",\"dev\":\"%s\",\"raw\":%d,\"v\":%.3f,\"ms\":%lu}",
+             DEVICE_NAME, raw, volts, millis());
+    sendJson(buf);
+  }
+
+  delay(20);
+}
